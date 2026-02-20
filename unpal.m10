@@ -1,0 +1,1036 @@
+	TITLE	UNPAL	A disassembler for PDP 11 code
+	SUBTTL	Written by Kevin Cole at Gallaudet College, May 1981
+
+	SEARCH	UUOSYM,MACTEN
+
+;    This was one bear of a program... It still has additions to be made,
+; but for now, is damn good.  It combines features from XFER.FOR, LOADER.P11
+; UNPAL.P11 and a cast of thousands.
+;
+; NOTE: The file must NOT be in /IMAGE mode... The program looks for 4
+;	bytes to a DEC 10 word.  Packed mode required.
+;
+;Revision History:
+;
+;	06/10/81  KJC(1)  Added the Memory nonsense instructions and some
+;			  Floating Point.
+;	09/23/81  KJC(2)  Remembered to initialize the Byte Instruction
+;			  Flag...
+;	10/19/81  KJC(3)  Add a <FF> between consecutive disassemblies in
+;			  the same core image. (By answering "Y" to the
+;			  "More?" question.)
+;	10/19/81  KJC(4)  Fixed SOB Effective Address calculation
+;	11/04/81  KJC(5)  Added .=### and .END ### support
+;	11/05/81  KJC(6)  Cleaned up and enhanced error processing.
+;	02/05/82  KJC(7)  Cause truncation of addresses beyond 177777
+;	09/10/82  KJC(8)  Fixed a stupid bug. Now you can have a Z or a 9
+;			  in the filename.
+;	09/10/82  KJC(9)  Also fixed it so question will be asked a second
+;			  time.
+
+UNPWHO==	3			;Last modified by KJC
+UNPVER==	3			;Release 3
+UNPMIN==	3			;Minor Version 3
+UNPEDT==	11			;Edit 9
+
+	LOC	137
+	BYTE	(3)UNPWHO(9)UNPVER(6)UNPMIN(18)UNPEDT
+	RELOC
+
+	TWOSEG
+
+	RELOC	0			;Low segment follows
+
+	SUBTTL	PDL, Symbol Definitions, etc.
+
+CR=	15
+RUB=	14525				;ASCII "RU" sort of
+SPACE=	10000				;ASCII "<SPACE>"
+CTRL=	17500				;ASCII "^x"
+FF=	060000000000			;ASCIZ "<FF>"
+CRLF=	064240000000			;ASCIZ "<CR><LF>"
+TAB=	044000000000			;ASCIZ "<TAB>"
+SLASH=	274220000000			;ASCIZ "/<TAB>"
+OQUOTE=	045040000000			;ASCIZ "<TAB>""
+CQUOTE=	210220000000			;ASCIZ ""<TAB>"
+COMMA=	260000000000			;ASCIZ ","
+AT=	400000000000			;ASCIZ "@"
+NOSIGN=	214000000000			;ASCIZ "#"
+LEFT=	240000000000			;ASCIZ "("
+RIGHT=	244000000000			;ASCIZ ")"
+
+ICHAN=	1				;Input channel
+OCHAN=	2				;Output channel
+EOF=	20000				;End Of File status bit
+
+DIGIT=	0				;For Holding 1 octal digit
+ZERWDS=	0				;For counting number of zero words
+ERRNUM=	1				;LOADER's Error number
+ZFLAG=	1				;OCTAL's zero supress flag
+WORD=	1				;Used in READ
+INDEX=	2				;Used in FOR loops
+TEXT=	2				;Points to start of text string
+CHKSUM=	3				;CHECKSUM
+ASCIBP=	3				;ASCII Byte Pointer used in OCTAL
+OPCODE=	3				;Holds Op code from table for current word
+ADDR=	4				;Goes from PDP 11 address to DEC 10
+OFFSET=	ADDR+1				;Offset into a DEC10 word
+TFLAG=	5				;Type it or Write it flag
+BP=	6				;Byte Pointer
+PC=	7				;PDP 11/60 PC
+TEMP=	10				;Used to return arguments
+SWAP=	TEMP+1				;Used to swap source 'n' dest
+ENTRY=	11				;Mnemonic Table Entry Index
+GROUP=	12				;Group Index
+MODE=	12				;Mode Index
+BYTE=	13				;For writing a byte
+BFLAG=	14				;Byte Instruction Flag
+DEFLAG=	15				;Defered Flag
+CHRCNT=	16				;ASCII Character Counter
+P=	17				;Stack Pointer
+
+PLEN=	20				;Length of stack
+PDL:	BLOCK	PLEN			;Push Down List (Stack)
+LIMITS:	IOWD	PLEN,PDL		;Length and Start Address
+
+BINBLK:	XWD	0,.IOIMG		;Image mode: 36 bits per word
+	SIXBIT	/ALL/			;Search all disks
+	XWD	0,IBUF			;Open as Read only (SEQIN)
+
+IBUF:	Z				;Points to the Input buffer
+IBPTR:	Z				;Byte Pointer to the next character
+IBCT:	Z				;Character count
+BINFIL:	Z				;Filename
+	SIXBIT	/BIN/			;Extension
+	Z				;Ignored
+	Z				;PPN
+
+LSTBLK:	XWD	0,.IOASC		;ASCII mode: 5 7-bit bytes per word
+	SIXBIT	/DSK/			;Put it on user's disk
+	XWD	OBUF,0			;Open as Write only (SEQOUT)
+
+OBUF:	Z				;Points to Output buffer
+OBPTR:	Z				;Byte pointer to output character
+OBCT:	Z				;Character count
+LSTFIL:	Z				;Filename
+	SIXBIT	/LST/			;Extension
+	Z				;Ignored
+	Z				;PPN
+
+BCLOW:	Z
+BC:	Z				;Byte Count
+LALOW:	Z
+LA:	Z				;Load Address
+EA:	Z				;Part of the Effective Address
+FIRST:	EXP	-1			;Initial condition no first address
+LAST:	Z				;Last address used
+START:	Z				;Start Execution address
+HI:	Z
+NUMBER:	BLOCK	2			;Hold area for ASCII octal number
+LOMEM:	BLOCK	100000			;64K memory... (2 PDP words = 1 DEC )
+HIMEM=	.
+SIZE=	<HIMEM-LOMEM>*4
+	RELOC	400000			;High segment follows
+
+	SUBTTL	The Main Routine
+
+	SIXBIT	/UNPAL/			;For the debug system
+UNPAL:	MOVE	P,LIMITS		;Set up Stack Pointer
+	PUSHJ	P,INITLZ		;Initialize everything
+	PUSHJ	P,SCAN			;Get a filename
+	PUSHJ	P,OPENS			;Open files
+	PUSHJ	P,LOADER		;Load into pseudo-memory
+MORE:	PUSHJ	P,DIS			;Disassemble it
+	OUTSTR	[CRLF]
+	OUTSTR	[ASCIZ \More ?	\]	;Do we have more to disassemble
+	INCHRW	TEMP			;Get answer
+	OUTSTR	[CRLF]			;Acknowledge answer
+	ANDI	TEMP,137		;Make it UPPER CASE
+	CAIE	TEMP,"Y"		;If not "Y" assume "N"		KJC(3)
+	  JRST	DONE			;"N" assumed. Done.		KJC(3)
+	MOVEI	TEXT,[FF]		;Was a "Y". Output a Form Feed	KJC(3)
+	PUSHJ	P,WRITE			; between memory dump sections	KJC(3)
+	JRST	MORE			;And continue.            	KJC(3)
+DONE:	MOVEI	TEXT,DOTEND		;			KJC(5)
+	PUSHJ	P,WRITE			;Output a ".END"	KJC(5)
+	MOVE	TEMP,START		;			KJC(5)
+	SETZ	TFLAG,			;Get the start address	KJC(5)
+	PUSHJ	P,OCTAL			; .END   address	KJC(5)
+	MOVEI	TEXT,[CRLF]		;			KJC(5)
+	PUSHJ	P,WRITE			;Trailing <CRLF>	KJC(5)
+	EXIT	0,
+
+	SUBTTL	INITLZ	Initializes memory, AC's, and I/O devices
+
+	SIXBIT	/INITLZ/		;For Debugging
+INITLZ:	RESET				;Play with I/O devices.
+	MOVE	16,[XWD	LOMEM,LOMEM+1]
+	SETZM	LOMEM
+	BLT	16,HIMEM-1		;Fill memory with 0,,0
+	MOVEI	16,1
+	SETZ	0,
+	BLT	16,16			;Clear all the registers.
+	POPJ	P,			;Return
+
+	SUBTTL	SCAN	Gets a 6-character filename
+
+	SIXBIT	/SCAN/			;For Debugging
+SCAN:	OUTSTR	[ASCIZ	\
+Binary File: \]
+	MOVEI	CHRCNT,6		;Maximum filename Length
+	MOVE	BP,NAMEBP		;Load up our byte pointer
+GETFN:	INCHWL	TEMP
+	CAIN	TEMP,"."		;Did we see a period ?
+	  JRST	SCNRET			;Yep. Ignore rest
+	CAIN	TEMP,CR			;Did we see a CR ?
+	  JRST	SCNRET			;Yes. Ignore
+	CAIL	TEMP,140		;Lower Case ?
+	  SUBI	TEMP,40			;Make Upper Case
+	CAIL	TEMP,"A"
+	CAILE	TEMP,"Z"		;Is it between "A" and "Z" KJC(8)
+	  JRST	NUM			;  No, so see if it is a number.
+	  JRST	OK			;  Yes, so all is cool
+NUM:	CAIL	TEMP,"0"
+	CAILE	TEMP,"9"		;Is it between "0" and "9" KJC(8)
+	  JRST	AERROR			;  No. We got problems.
+OK:	  SUBI	TEMP,40			;Change to SIXBIT
+	IDPB	TEMP,BP			;And stuff it
+	SOJG	CHRCNT,GETFN		;Get the next character
+SCNRET:	CLRBFI				;Get the LF produced by the CR etc
+	MOVE	TEMP,BINFIL		;Get the binary filename
+	MOVEM	TEMP,LSTFIL		;And copy it for the list filename
+	POPJ	P,			;Return
+
+	SUBTTL	OPENS	Opens the Input and Output files
+
+	SIXBIT	/OPENS/			;For Debugging
+OPENS:	OPEN	ICHAN,BINBLK		;Open a channel for input from disk
+	  PUSHJ	P,IOFAIL		; Problems ??
+	INBUF	ICHAN,1			;Set up 1 input buffer
+	LOOKUP	ICHAN,BINFIL		;Open .BIN file for input
+	  PUSHJ	P,IOFAIL		; Problems ??
+	OPEN	OCHAN,LSTBLK		;Open a channel for output to disk
+	  PUSHJ	P,IOFAIL		; Problems ??
+	OUTBUF	OCHAN,1			;Set up 1 output buffer
+	ENTER	OCHAN,LSTFIL		;Open .LST file for output
+	  PUSHJ	P,IOFAIL		; Problems ??
+	POPJ	P,			;Return
+
+	SUBTTL	LOADER	Loads Pseudo-memory with PDP-11 code
+
+	SIXBIT	/LOADER/		;For Debugging
+LOADER:	PUSHJ	P,GETBYT		;TEMP = GETBYTE()
+	  JUMPE	TEMP,LOADER		;If (TEMP == 0) Go to LOADER
+	MOVE	CHKSUM,TEMP		;CHECKSUM = TEMP
+	CAIN	TEMP,1
+	  JRST	ENDIF1
+	MOVEI	ERRNUM,0
+	PUSHJ	P,LOAERR		;If (TEMP != 1) LOAERR (0)
+ENDIF1:	PUSHJ	P,GETBYT		;TEMP = GETBYTE()
+	ADD	CHKSUM,TEMP		;CHECKSUM = CHECKSUM + TEMP
+	JUMPE	TEMP,ENDIF2
+	MOVEI	ERRNUM,1
+	PUSHJ	P,LOAERR		;If (TEMP != 0) LOAERR (1)
+ENDIF2:	PUSHJ	P,GETBYT		;TEMP = GETBYTE()
+	ADD	CHKSUM,TEMP		;CHECKSUM = CHECKSUM + TEMP
+	MOVEM	TEMP,BCLOW		;BCLOW = TEMP
+	PUSHJ	P,GETBYT		;TEMP = GETBYTE()
+	ADD	CHKSUM,TEMP		;CHECKSUM = CHECKSUM + BCHIGH
+	LSH	TEMP,10
+	ADD	TEMP,BCLOW
+	MOVEM	TEMP,BC			;BC = (BCHIGH * 400) + BCLOW
+	PUSHJ	P,GETBYT		;TEMP = GETBYTE()
+	ADD	CHKSUM,TEMP		;CHECKSUM = CHECKSUM + TEMP
+	MOVEM	TEMP,LALOW		;LALOW = TEMP
+	PUSHJ	P,GETBYT		;TEMP = GETBYTE()
+	ADD	CHKSUM,TEMP		;CHECKSUM = CHECKSUM + LAHIGH
+	LSH	TEMP,10
+	ADD	TEMP,LALOW
+	MOVEM	TEMP,LA			;LA = (LAHIGH * 400) + LALOW
+	SKIPGE	FIRST
+	MOVEM	TEMP,FIRST		;If (FIRST < 0) FIRST = TEMP
+	MOVE	TEMP,BC			;TEMP = BC
+	CAIG	TEMP,6
+	  JRST	ENDIF3			;If (BC <= 6) Skip Loop
+	SETZ	PC,			;PC = 0
+FOR1:	MOVE	TEMP,BC
+	SUBI	TEMP,6			;TEMP = BC - 6
+	CAMN	PC,TEMP
+	JRST	ENDFR1			;If (PC == BC-6) End For Loop
+	PUSHJ	P,GETBYT		;TEMP = GETBYTE()
+	ADD	CHKSUM,TEMP		;CHECKSUM = CHECKSUM + TEMP
+	MOVE	ADDR,LA
+	ADD	ADDR,PC			;ADDR = LA + PC
+	MOVEM	ADDR,LAST		;Save Last used address
+	PUSHJ	P,PUTBYT		;MEMORY(ADDR) = TEMP
+	AOJA	PC,FOR1			;Continue For Loop
+ENDFR1:	PUSHJ	P,GETBYT		;TEMP = GETBYTE()
+	ADD	CHKSUM,TEMP		;CHECKSUM = CHECKSUM + TEMP
+	TRNN	CHKSUM,377
+	JRST	LOADER			;If (CHECKSUM & 377 == 0) Get Block
+	MOVEI	ERRNUM,2
+	PUSHJ	P,LOAERR		; Else LOAERR (2)
+	JRST	LOADER
+ENDIF3:	MOVE	TEMP,BC			;TEMP = BC
+	CAIN	TEMP,6
+	  JRST	ENDIF5
+	MOVEI	ERRNUM,3
+	PUSHJ	P,LOAERR		;If (BC != 6) LOAERR (3)
+ENDIF5:	MOVE	TEMP,LA			;TEMP = LA
+	TRNN	TEMP,1
+	JRST	TELL			;If (LA & 1 == 0) We is done
+	MOVEI	ERRNUM,4
+	PUSHJ	P,LOAERR		; Else LOAERR (4)
+	POPJ	P,
+TELL:	MOVEM	TEMP,START		;Save start address
+	OUTSTR	[CRLF]
+	OUTSTR	[ASCIZ	\First Used:	\]
+	MOVE	TEMP,FIRST
+	SETO	TFLAG,			;Type FIRST...
+	PUSHJ	P,NOCTAL		;...with no zero suppression
+	OUTSTR	[CRLF]
+	OUTSTR	[ASCIZ	\Last Used:	\]
+	MOVE	TEMP,LAST
+	SETO	TFLAG,			;Type LAST...
+	PUSHJ	P,NOCTAL		;...with no zero supression
+	OUTSTR	[CRLF]			;<CRLF>
+	OUTSTR	[ASCIZ	\Start Address:	\]
+	MOVE	TEMP,START
+	SETO	TFLAG,			;Type START...
+	PUSHJ	P,NOCTAL		;...with no zero suppression
+	OUTSTR	[CRLF]			;<CRLF>
+	OUTSTR	[CRLF]			;<CRLF>
+	POPJ	P,			;Return
+
+	SUBTTL	GETBYT and PUTBYT (Betcha can't guess what they do)
+
+	SIXBIT	/GETBYT/
+GETBYT:	SKIPG	INDEX
+	PUSHJ	P,READ			;If (INDEX <= 0) Read a word
+	MOVE	BP,PNTRS(INDEX)		;Point to right byte
+	AOJ	BP,			;In the right word
+	LDB	TEMP,BP			;Get a Byte
+	AOJ	INDEX,			;INDEX = INDEX + 1
+	CAIN	INDEX,4
+	  SETZ	INDEX,			;If (INDEX == 4) INDEX = 0
+	POPJ	P,
+
+READ:	SOSGE	IBCT			;Room in Buffer ?
+	JRST	RDBUF			;No. Read a new buffer.
+	ILDB	WORD,IBPTR		;Yes. Get a word.
+	SETZ	INDEX			;INDEX = 0
+	POPJ	P,			;Return to GETBYT
+
+RDBUF:	IN	ICHAN,			;Get a buffer
+	JRST	READ			;Return to READ
+	STATO	ICHAN,EOF		;End of File ???
+	PUSHJ	P,IOFAIL		;Nope. A real error
+	OUTSTR	[ASCIZ	\? EOF (I think this is an error...)
+\]
+	POPJ	P,			;Return anyway
+
+	SIXBIT	/PUTBYT/		;For Debugging
+PUTBYT:	IDIVI	ADDR,4			;Get the right word
+	CAIL	ADDR,HIMEM
+	  JRST	PCERR
+	MOVE	BP,PNTRS(OFFSET)	;Get the right offset into the word
+	ADDI	ADDR,LOMEM		;Make it the right psuedo-word
+	ADD	BP,ADDR			;Add effective address to it
+	DPB	TEMP,BP			;Drop a byte there.
+	POPJ	P,			;Return
+
+	SUBTTL	DIS	The actual Disassembler
+
+	SIXBIT	/DIS/
+DIS:	OUTSTR	[ASCIZ	\Low Bounds ?	\]
+	PUSHJ	P,GETNUM
+	JUMPGE	ERRNUM,USRERR		;If we got an ERROR report it. KJC(6)
+	MOVEM	TEMP,PC			;PC = Low Bounds
+	OUTSTR	[ASCIZ	\High Bounds ?	\]
+	PUSHJ	P,GETNUM
+	JUMPGE	ERRNUM,USRERR		;If we got an ERROR report it. KJC(6)
+	MOVEM	TEMP,HI
+	CAMLE	PC,HI			;If Starting PC > Hi address...
+	  MOVEI	ERRNUM,3		;Out of Order Error	KJC(6)
+	JUMPGE	ERRNUM,USRERR		;If we got an ERROR report it. KJC(6)
+	MOVEI	TEXT,DOTEQL		;Output a .=	KJC(5)
+	PUSHJ	P,WRITE			;		KJC(5)
+	MOVE	TEMP,PC			;Get the PC	KJC(5)
+	SETZ	TFLAG,			;Write it	KJC(5)
+	PUSHJ	P,OCTAL			; .=PC		KJC(5)
+	SETZ	DEFLAG,			;Defered flag off
+	SETZ	BFLAG,			;Byte Instruction Flag Off -- KJC(2)
+
+UNLOAD:	PUSHJ	P,DUMP			;Output Address and Contents
+	PUSHJ	P,TABIT			;Put out a <TAB>
+	CAIL	TEMP,105000
+	CAIL	TEMP,160000		;Is it a byte instruction ?
+	  JRST	CLASFY			;Definitely not
+	CAIL	TEMP,106400		;Maybe
+	CAIL	TEMP,110000
+	  SKIPA				;Definitely.
+	  JRST	CLASFY			;Definately not
+	SETO	BFLAG,			;Byte Instruction Flag On
+	ANDI	TEMP,77777		;Lop off "B" bit
+CLASFY:	PUSHJ	P,SEARCH
+	JRST	@CHOICE(GROUP)
+
+CHOICE:	EXP	GROUP0, GROUP1, GROUP2, GROUP3, GROUP4
+	EXP	GROUP5, GROUP6, GROUP7, NOCODE
+
+NOCODE:	MOVEI	TEXT,NUMBER
+	PUSHJ	P,WRITE
+	JRST	FETCH
+
+;Group 0 -- Operate Group		(OOOOOOOOOOOOOOOO)
+
+GROUP0:	SETZ	ZERWDS,			;ZERWDS = 0
+	JUMPE	TEMP,FILL		;Is this a HALT or a series of 0's ?
+	PUSHJ	P,SPLIT			;Normal Instruction
+	JRST	FETCH			;Next...
+FILL:	AOJ	ZERWDS,			;ZERWDS = ZERWDS + 1
+	ADDI	PC,2			;Point to next word
+	CAMLE	PC,HI			;Are we still below High Bound
+	  JRST	BLKW			;Nope. Finish things off.
+	PUSHJ	P,MAP			;Yep. Get a word from Pseudo mem
+	JUMPE	TEMP,FILL		;Another zero word ?
+BLKW:	CAIN	ZERWDS,1		;How many did we see in a row ?
+	  JRST	SORRY			;Only 1 ? Sorry, Must be a real HALT
+	MOVEI	TEXT,BLOCKW		;Time to output a .BLKW
+	PUSHJ	P,WRITE
+	MOVE	TEMP,ZERWDS
+	SETZ	TFLAG,			;Write it
+	PUSHJ	P,OCTAL			;	.BLKW	######
+	SUBI	PC,2			;Reset PC to point to last zero word
+	JRST	FETCH			;Proceed as if nothing has happened
+SORRY:	MOVEI	TEXT,2(ENTRY)		;A real HALT
+	PUSHJ	P,WRITE			;Output it
+	SUBI	PC,2			;Reset PC to point to last zero word
+	JRST	FETCH			;Continue
+
+;Group 1 -- Single Operand Group	(OOOOOOOOOOmmmrrr)
+
+GROUP1:	PUSHJ	P,SPLIT			;Splits and prints
+	JUMPE	BFLAG,ADDR1		;Byte Instruction ?
+	MOVEI	TEXT,[ASCIZ \B\]
+	PUSHJ	P,WRITE			;Yep. Output a "B"
+ADDR1:	PUSHJ	P,TABIT			;Output a <TAB>
+	PUSHJ	P,ADRES			;Decypher the Address
+	JRST	FETCH
+
+;Group 2 -- Branches			(OOOOOOOOoooooooo)
+
+GROUP2:	PUSHJ	P,SPLIT			;Prints Mnemonic and gets offset
+	PUSHJ	P,TABIT			;Output a <TAB>
+	CAIL	TEMP,200		;Is it negitive ?
+	  TDO	TEMP,[-1,,777400]	;Yep. Extend sign.
+	ASH	TEMP,1			;Offset * 2
+	ADD	TEMP,PC			;Effective address
+	ADDI	TEMP,2			;Now it's right...
+	SETZ	TFLAG,			;Write it
+	PUSHJ	P,OCTAL			;Zero-suppress Octal to ASCII
+	JRST	FETCH
+
+;Group 3 -- Double Operand Group	(OOOOmmmsssmmmddd)
+
+GROUP3:	PUSHJ	P,SPLIT			;Print Mnemonic and get Address Field
+	JUMPE	BFLAG,ADDR2		;Byte Instruction ?
+	MOVEI	TEXT,[ASCIZ \B\]
+	PUSHJ	P,WRITE			;Yep. Output a "B"
+ADDR2:	PUSHJ	P,TABIT			;Output a <TAB>
+	PUSH	P,TEMP			;Save TEMP
+	ASH	TEMP,-6			;Get Source Mode and Reg
+	PUSHJ	P,ADRES
+	MOVEI	TEXT,[COMMA]
+	PUSHJ	P,WRITE			;Output a ","
+	POP	P,TEMP			;Restore TEMP
+	PUSHJ	P,ADRES
+	JRST	FETCH
+
+;Group 4 -- EMT, TRAPS, SPL, and MARK	(OOOOOOOOnnnnnnnn)
+
+GROUP4:	PUSHJ	P,SPLIT			;Print Mnemonic and get address
+	PUSHJ	P,TABIT			;Output a <TAB>
+	SETZ	TFLAG,			;Write it
+	PUSHJ	P,OCTAL			;Output the Trap number
+	JRST	FETCH			;Return
+
+;Group 5 -- Condition Codes		(OOOOOOOOOOOObbbb)
+
+GROUP5:	PUSHJ	P,SPLIT			;Get Part of mnemonic...
+	AOJ	TEMP,
+	CAIE	TEMP,17			;All set ?
+	  JRST	CHKC			;No.
+	MOVEI	TEXT,[ASCIZ \CC\]	;Yes.
+	PUSHJ	P,WRITE			;Output a "CC"
+	JRST	FETCH
+CHKC:	MOVEI	TEXT,[ASCIZ \L\]	;For Clear
+	CAIL	OPCODE,261
+	  MOVEI	TEXT,[ASCIZ \E\]	;Oops, Make that Set
+	PUSHJ	P,WRITE
+	TRNN	TEMP,1
+	JRST	CHKV			;If C-bit off skip
+	MOVEI	TEXT,[ASCIZ \C\]
+	PUSHJ	P,WRITE			;Else output a "C"
+CHKV:	TRNN	TEMP,2
+	JRST	CHKZ			;If V-Bit off skip
+	MOVEI	TEXT,[ASCIZ \V\]
+	PUSHJ	P,WRITE			;Else output a "V"
+CHKZ:	TRNN	TEMP,4
+	JRST	CHKN			;If Z-Bit off skip
+	MOVEI	TEXT,[ASCIZ \Z\]
+	PUSHJ	P,WRITE			;Else output a "Z"
+CHKN:	TRNN	TEMP,10
+	JRST	FETCH			;If N-Bit off, finish
+	MOVEI	TEXT,[ASCIZ \N\]
+	PUSHJ	P,WRITE			;Else output a "N"
+	JRST	FETCH
+
+;Group 6 -- SOB				(OOOOOOrrrooooooo)
+
+GROUP6:	PUSHJ	P,SPLIT
+	PUSHJ	P,TABIT			;Output a <TAB>
+	PUSH	P,TEMP			;Save TEMP
+	ASH	TEMP,-6			;Get Addr field
+	PUSHJ	P,ADRES
+	MOVEI	TEXT,[COMMA]
+	PUSHJ	P,WRITE			;Output a ","
+	POP	P,TEMP			;Restore TEMP
+	ANDI	TEMP,77			;Get Offset
+	MOVN	TEMP,TEMP		;Negate it
+	ASH	TEMP,1			; -(TEMP) * 2		   KJC(4)
+	ADD	TEMP,PC			;Effective address
+	ADDI	TEMP,2			;Correct Effective Address KJC(4)
+	SETZ	TFLAG,			;Write it
+	PUSHJ	P,OCTAL			;Zero-suppress Octal to ASCII
+	JRST	FETCH
+
+;Group 7 -- MUL, DIV, ASH, ASHC, etc.	(OOOOmmmdddmmmsss)
+
+GROUP7:	PUSHJ	P,SPLIT			;Output mnemonic and get address field
+	IDIVI	TEMP,100
+	IMULI	SWAP,100
+	ADD	TEMP,SWAP		;Swap source and destination fields
+	JRST	ADDR2
+
+FETCH:	JRST	@INC(DEFLAG)
+
+INC:	EXP	NONE,ONE,TWO		;Number of words to fetch
+
+TWO:	SUBI	PC,2			;Fetcha word
+	PUSHJ	P,DUMP			;And Dump address and contents
+	ADDI	PC,2
+ONE:	PUSHJ	P,DUMP			;Again
+	SETZ	DEFLAG,			;Turn off Defered Flag
+NONE:	SETZ	BFLAG,			;Byte Instruction Flag Off
+	ADDI	PC,2			;PC = PC + 2
+	CAMG	PC,HI			;Still More ?
+	  JRST	UNLOAD			;Yep. Unload some more.
+	MOVEI	TEXT,[CRLF]		;Nope. Finish up.
+	PUSHJ	P,WRITE			;Output a Trailing <CRLF>
+	POPJ	P,			;And return.
+
+	SUBTTL	DUMP	Dumps the address and contents
+
+	SIXBIT	/DUMP/			;For Debugging
+DUMP:	MOVEI	TEXT,[CRLF]
+	PUSHJ	P,WRITE			;Output a <CRLF>
+	MOVE	TEMP,PC			;Get PC
+	SETZ	TFLAG,			;Write it
+	PUSHJ	P,NOCTAL		;Convert Address
+	MOVEI	TEXT,[SLASH]
+	PUSHJ	P,WRITE			;Add / <TAB> to it
+	PUSHJ	P,MAP			;Maps PC to DEC10 halfword
+	SETZ	TFLAG,			;Write it
+	PUSHJ	P,NOCTAL		;Convert contents
+	PUSHJ	P,TABIT
+	MOVEI	TEXT,[OQUOTE]
+	PUSHJ	P,WRITE			;Output an open quote
+	MOVE	SWAP,TEMP
+	PUSHJ	P,SEEABL		;Make it into characters
+	MOVE	SWAP,TEMP
+	ASH	SWAP,-10		;Get the second character
+	PUSHJ	P,SEEABL
+	MOVEI	TEXT,[CQUOTE]
+	PUSHJ	P,WRITE			;And a closing quote
+	POPJ	P,			;Return
+
+	SUBTTL	SEEABL	Makes seeable ASCII characters
+
+	SIXBIT	/SEEABL/
+SEEABL:	ANDI	SWAP,177		;Get first character
+	CAIN	SWAP,177		;Is it a Rubout ?
+	  MOVEI	SWAP,RUB		;Yep. Change it to "RU"
+	CAIG	SWAP,37			;Is it a control character ?
+	  ADDI	SWAP,CTRL		;Yes, add in magic
+	ADDI	SWAP,SPACE		;Fix everything
+	ROT	SWAP,-16		;Make it 2 ASCIZ characters
+	MOVEI	TEXT,SWAP		;Point to it
+	PUSHJ	P,WRITE			;Do it.
+	POPJ	P,			;Return
+
+	SUBTTL	GETNUM	Gets ASCII number from keyboard, yields octal
+
+	SIXBIT	/GETNUM/		;For Debugging
+GETNUM:	SETO	ERRNUM,			;ERRNUM = -1 (No error) KJC(6)
+	SETZ	TEMP,			;TEMP = 0
+	MOVEI	CHRCNT,6		;For CHRCNT = 6 to 1
+GETNXT:	INCHWL	DIGIT
+	CAIN	DIGIT,CR
+	  JRST	RID			;Get rid of junk
+	CAIL	DIGIT,"0"
+	CAILE	DIGIT,"7"
+	  JRST	DIGERR			;Not Octal Digit ERROR KJC(6)
+	ASH	TEMP,3			;TEMP = TEMP * 8
+	SUBI	DIGIT,"0"		;Make Binary
+	ADD	TEMP,DIGIT		;TEMP = (TEMP * 8) + DIGIT
+	SOJG	CHRCNT,GETNXT		;Next CHRCNT
+RID:	CLRBFI				;Get rid of extra junk typed
+	TRNE	TEMP,1
+	  JRST	ODDERR			;Odd Address ERROR   KJC(6)
+	CAIL	TEMP,SIZE
+	  JRST	BOUERR			;Address Out of Bounds ERROR KJC(6)
+	POPJ	P,			;Return
+BOUERR:	AOJ	ERRNUM,			;ERRNUM = 2		KJC(6)
+ODDERR:	AOJ	ERRNUM,			;ERRNUM = 1		KJC(6)
+DIGERR:	AOJ	ERRNUM,			;ERRNUM = 0		KJC(6)
+	CLRBFI				;Get rid of extra junk typed
+	POPJ	P,			;Return
+
+	SUBTTL	MAP	Maps PDP 11/60 PC to DEC10 Halfword
+
+	SIXBIT	/MAP/			;For Debugging
+MAP:	MOVE	ADDR,PC
+	IDIVI	ADDR,4			;Get right word
+	ADDI	ADDR,LOMEM		;Make it a pseudo word
+	HLRZ	TEMP,(ADDR)		;Get a word
+	SKIPE	OFFSET			;Was it this one or the next one ?
+	HRRZ	TEMP,(ADDR)		;Next one
+	POPJ	P,			;Return
+
+	SUBTTL	NOCTAL and OCTAL  Some typeout routines
+
+	SIXBIT	/NOCTAL/
+NOCTAL:	SETZ	ZFLAG,			;Zero suppress ZFLAG = Off
+	SKIPA
+OCTAL:	SETO	ZFLAG,			;Zero suppress on
+	MOVE	BP,BITS3		;Set up byte pointer
+	MOVE	ASCIBP,BITS7
+	ADDI	ASCIBP,NUMBER		;Set up other Byte pointer
+	MOVEI	CHRCNT,6		;Set up counter
+	SETZ	DIGIT,			;DIGIT = 0
+NEXDIG:	CAIE	CHRCNT,1
+	SKIPE	DIGIT
+	  SETZ	ZFLAG,			;If (I == 1 or DIGIT != 0) ZFLAG = Off
+	ILDB	DIGIT,BP		;Get a digit
+	SKIPN	DIGIT
+	SKIPN	ZFLAG
+	ADDI	DIGIT,"0"		;If (DIGIT != 0 or ZFLAG == 0) Change to ASCII
+	SKIPE	DIGIT			;If still 0, don't output it.
+	IDPB	DIGIT,ASCIBP		;Put it someplace
+	SOJG	CHRCNT,NEXDIG		;Get next digit
+	SETZ	DIGIT,
+	IDPB	DIGIT,ASCIBP		;Insure a Trailing zero byte (ASCIZ)
+	JUMPE	TFLAG,WRITIT		;Type it or write it ?
+	OUTSTR	NUMBER			;Type it
+	POPJ	P,			;Return
+WRITIT:	MOVEI	TEXT,NUMBER
+	PUSHJ	P,WRITE			;Write it
+	POPJ	P,			;Return
+
+	SUBTTL	ADRES	Decyphers Address fields
+
+	SIXBIT	/ADRES/			;For Debugging
+ADRES:	ANDI	TEMP,77			;Remove Rubbish
+	TRZN	TEMP,10			;Is it Defered ?
+	JRST	A1			;Nope
+	MOVEI	TEXT,[AT]
+	PUSHJ	P,WRITE			;Output an "@"
+A1:	MOVE	MODE,TEMP		;Save for Splitting Mode from Reg
+	ANDI	TEMP,27			;Remove part of the mode
+	CAIN	TEMP,27			;Is it a Off the PC ?
+	  JRST	PCREF			;Yep.
+	ANDI	TEMP,7			;Save Register
+	ASH	MODE,-4			;Get Mode
+	JRST	@WHICH(MODE)
+
+WHICH:	EXP	REG,AUTINC,AUTDEC,INDXED
+
+;Register Mode
+
+REG:	MOVEI	TEXT,REGTAB(TEMP)
+	PUSHJ	P,WRITE			;Output the Register
+	POPJ	P,			;Return
+REGTAB:	ASCIZ	\%0\
+	ASCIZ	\%1\
+	ASCIZ	\%2\
+	ASCIZ	\%3\
+	ASCIZ	\%4\
+	ASCIZ	\%5\
+	ASCIZ	\SP\			;Stack Pointer
+	ASCIZ	\PC\			;Program Counter
+
+;Auto Increment Mode
+
+AUTINC:	MOVEI	TEXT,[LEFT]
+	PUSHJ	P,WRITE			;Output Left Paren "("
+	PUSHJ	P,REG			;Output the Register
+	MOVEI	TEXT,[ASCIZ \)+\]
+	PUSHJ	P,WRITE			;Output ")+"
+	POPJ	P,			;Return
+
+;Auto Decrement Mode
+
+AUTDEC:	MOVEI	TEXT,[ASCIZ \-(\]
+	PUSHJ	P,WRITE			;Output "-("
+	PUSHJ	P,REG			;Output the Register
+	MOVEI	TEXT,[RIGHT]
+	PUSHJ	P,WRITE			;Output Right Paren ")"
+	POPJ	P,			;Return
+
+;Indexed Mode
+
+INDXED:	ADDI	DEFLAG,1		;How Defered are we ?
+	ADDI	PC,2			;Update the PC
+	PUSH	P,TEMP			;Save TEMP
+	PUSHJ	P,MAP			;Get the next word
+	SETZ	TFLAG,
+	PUSHJ	P,OCTAL			;Output it as part of the address
+	MOVEI	TEXT,[LEFT]
+	PUSHJ	P,WRITE			;Left Paren "("
+	POP	P,TEMP			;Restore TEMP
+	PUSHJ	P,REG			;Register
+	MOVEI	TEXT,[RIGHT]
+	PUSHJ	P,WRITE			;Right Paren ")"
+	POPJ	P,			;Return
+
+;Relative and Immediate Modes
+
+PCREF:	ADDI	DEFLAG,1		;Still Further Deferment
+	ADDI	PC,2			;Update the PC
+	PUSHJ	P,MAP			;Get the next word
+	TRNN	MODE,40			;Mode = Immediate (2) or Relative (6) ?
+	JRST	IMMED			;Immediate
+	ADD	TEMP,PC
+	ADDI	TEMP,2			;Relative to PC+2 really
+	ANDI	TEMP,177777		;Hi-order truncation		KJC(7)
+	JRST	PC1
+IMMED:	MOVEI	TEXT,[NOSIGN]
+	PUSHJ	P,WRITE			;Output a "#"
+PC1:	SETZ	TFLAG,
+	PUSHJ	P,OCTAL			;Output a number
+	POPJ	P,			;Return
+
+	SUBTTL	SEARCH	Scans the Mnemonic table
+
+	SIXBIT	/SEARCH/
+SEARCH:	MOVEI	ENTRY,TABLE
+AGAIN:	CAMGE	TEMP,(ENTRY)
+	JRST	FOUND			;If (TABLE(ENTRY) > TEMP) End Loop
+	MOVEI	ENTRY,3(ENTRY)		;ENTRY = ENTRY + 3
+	JRST	AGAIN			;Continue Loop
+FOUND:	MOVE	GROUP,-2(ENTRY)		;Get Group code
+	SUBI	ENTRY,3			;Point to start of entry
+	POPJ	P,
+
+	SUBTTL	WRITE	Writes the File (With optional TAB)
+
+	SIXBIT	/WRITE/
+TABIT:	MOVEI	TEXT,[TAB]
+WRITE:	MOVE	BP,BITS7
+	ADD	BP,TEXT			;Point to String
+WRTCHR:	SOSG	OBCT			;Room in Buffer ?
+	JRST	WRBUF			;No. Write a buffer.
+	ILDB	BYTE,BP			;Yes. Get a byte
+	SKIPN	BYTE
+	POPJ	P,			;If (BYTE == 0) Return
+	IDPB	BYTE,OBPTR		;Else Store a Byte.
+	JRST	WRTCHR
+
+WRBUF:	OUT	OCHAN,			;Get a buffer
+	JRST	WRTCHR			;Return to WRITE
+	PUSHJ	P,IOFAIL		; Problems ???
+
+	SUBTTL	SPLIT	Prints mnemonic and gets address field
+
+	SIXBIT	/SPLIT/			;For Debugging
+SPLIT:	MOVE	OPCODE,(ENTRY)		;Get Opcode
+	SUB	TEMP,OPCODE		;Get Address Field
+	MOVEI	TEXT,2(ENTRY)
+	PUSHJ	P,WRITE			;Output Mnemonic
+	POPJ	P,			;Return
+
+	SUBTTL	Error routines and messages
+
+	SIXBIT	/LOAERR/
+LOAERR:	OUTSTR	@LOAMSG(ERRNUM)		;Choose the right error message
+	OUTSTR	[ASCIZ	\
+Type "C" to continue: \]		;Add in the continuation message
+	INCHRW	TEMP			;Ask user
+	OUTSTR	[CRLF]			;Force a CRLF
+	ANDI	TEMP,137		;Make answer Upper Case
+	CAIE	TEMP,"C"		;Did s(he) want to continue ?
+	  HALT				;Nope. Die.
+	POPJ	P,			;Yep. Continue
+LOAMSG:	[ASCIZ	\? Illegal Block Structure: Missing Leading 1.\]
+	[ASCIZ	\? Illegal Block Structure: Missing 0.\]
+	[ASCIZ	\? Checksum Error.\]
+	[ASCIZ	\? Illegal Byte Count.\]
+	[ASCIZ	\? Odd Start Address.\]
+
+USRERR:	OUTSTR	@USRMSG(ERRNUM)		;Choose the correct error message KJC(6)
+	OUTSTR	[CRLF]			;Follow with a <CRLF>      KJC(6)
+	OUTSTR	[CRLF]			;Follow with a <CRLF>      KJC(6)
+	JRST	DIS			;Give user another chance  KJC(6)
+USRMSG:	[ASCIZ	\? Not an Octal Number.\]			  ;KJC(6)
+	[ASCIZ	\? Odd Address Specified.\]			  ;KJC(6)
+	[ASCIZ	\? Address Out of Bounds.\]			  ;KJC(6)
+	[ASCIZ	\? Lower Bounds Greater Than Upper Bounds.\]	  ;KJC(6)
+
+AERROR:	OUTSTR	[ASCIZ	\
+? Special Characters not allowed.
+\]
+	CLRBFI				;KJC(9)
+	JRST	UNPAL			;Try again
+
+
+IOFAIL:	OUTSTR	[ASCIZ	\
+? I/O Failure... Aborting.
+\]
+	HALT
+
+PCERR:	OUTSTR	[ASCIZ \
+? Load Error -- Not enough Core.
+\]
+	HALT
+
+	SUBTTL	Pure Storage
+
+NAMEBP:	POINT	6,BINFIL
+PNTRS:	POINT	8,0,17			;First  word, first  byte
+	POINT	8,0,9			;First  word, second byte
+	POINT	8,0,35			;Second word, first  byte
+	POINT	8,0,27			;Second word, second byte
+BITS3:	POINT	3,TEMP,17		;For octal numbers
+BITS7:	POINT	7,0			;For ASCII Stuff
+
+	SUBTTL	Op Code Table
+
+TABLE:	EXP	0,0			;Format is
+	ASCIZ	\HALT\			;<Code><Group><Mnemonic>
+	EXP	1,0			;Three words per item
+	ASCIZ	\WAIT\
+	EXP	2,0
+	ASCIZ	\RTI\
+	EXP	3,0
+	ASCIZ	\BPT\
+	EXP	4,0
+	ASCIZ	\IOT\
+	EXP	5,0
+	ASCII	\RESET\
+	EXP	6,0
+	ASCIZ	\RTT\
+	EXP	7,10,-1			;No codes 7 - 77
+	EXP	100,1
+	ASCIZ	\JMP\
+	EXP	200,1
+	ASCIZ	\RTS\
+	EXP	210,10,-1		;No codes 210-227
+	EXP	230,4
+	ASCIZ	\SPL\
+	EXP	240,0
+	ASCIZ	\NOP\
+	EXP	241,5
+	ASCIZ	\C\
+	EXP	261,5
+	ASCIZ	\S\
+	EXP	300,1
+	ASCIZ	\SWAB\
+	EXP	400,2
+	ASCIZ	\BR \
+	EXP	1000,2
+	ASCIZ	\BNE\
+	EXP	1400,2
+	ASCIZ	\BEQ\
+	EXP	2000,2
+	ASCIZ	\BGE\
+	EXP	2400,2
+	ASCIZ	\BLT\
+	EXP	3000,2
+	ASCIZ	\BGT\
+	EXP	3400,2
+	ASCIZ	\BLE\
+	EXP	4000,3
+	ASCIZ	\JSR\
+	EXP	5000,1
+	ASCIZ	\CLR\
+	EXP	5100,1
+	ASCIZ	\COM\
+	EXP	5200,1
+	ASCIZ	\INC\
+	EXP	5300,1
+	ASCIZ	\DEC\
+	EXP	5400,1
+	ASCIZ	\NEG\
+	EXP	5500,1
+	ASCIZ	\ADC\
+	EXP	5600,1
+	ASCIZ	\SBC\
+	EXP	5700,1
+	ASCIZ	\TST\
+	EXP	6000,1
+	ASCIZ	\ROR\
+	EXP	6100,1
+	ASCIZ	\ROL\
+	EXP	6200,1
+	ASCIZ	\ASR\
+	EXP	6300,1
+	ASCIZ	\ASL\
+	EXP	6400,4
+	ASCIZ	\MARK\
+	EXP	6500,1
+	ASCIZ	\MFPI\
+	EXP	6600,1
+	ASCIZ	\MTPI\
+	EXP	6700,1
+	ASCIZ	\SXT\
+	EXP	7000,10,-1		;No codes 7000-7777
+	EXP	10000,3
+	ASCIZ	\MOV\
+	EXP	20000,3
+	ASCIZ	\CMP\
+	EXP	30000,3
+	ASCIZ	\BIT\
+	EXP	40000,3
+	ASCIZ	\BIC\
+	EXP	50000,3
+	ASCIZ	\BIS\
+	EXP	60000,3
+	ASCIZ	\ADD\
+	EXP	70000,7
+	ASCIZ	\MUL\
+	EXP	71000,7
+	ASCIZ	\DIV\
+	EXP	72000,7
+	ASCIZ	\ASH\
+	EXP	73000,7
+	ASCIZ	\ASHC\
+	EXP	74000,3
+	ASCIZ	\XOR\
+	EXP	75000,1
+	ASCIZ	\FADD\
+	EXP	75010,1
+	ASCIZ	\FSUB\
+	EXP	75020,1
+	ASCIZ	\FMUL\
+	EXP	75030,1
+	ASCIZ	\FDIV\
+	EXP	75040,10,-1		;No codes 75040-76577
+	EXP	76600,0
+	ASCIZ	\MED\
+	EXP	76601,10,-1		;No codes 76601-76677
+	EXP	76700,1
+	ASCIZ	\XFC\
+	EXP	77000,6
+	ASCIZ	\SOB\
+	EXP	100000,2
+	ASCIZ	\BPL\
+	EXP	100400,2
+	ASCIZ	\BMI\
+	EXP	101000,2
+	ASCIZ	\BHI\
+	EXP	101400,2
+	ASCIZ	\BLOS\
+	EXP	102000,2
+	ASCIZ	\BVC\
+	EXP	102400,2
+	ASCIZ	\BVS\
+	EXP	103000,2
+	ASCIZ	\BHIS\
+	EXP	103400,2
+	ASCIZ	\BLO\
+	EXP	104000,4
+	ASCIZ	\EMT\
+	EXP	104400,4
+	ASCIZ	\TRAP\
+	EXP	105000,10,-1		;No codes 105000-106377
+	EXP	106400,1
+	ASCIZ	\MTPS\
+	EXP	106500,1
+	ASCIZ	\MFPD\
+	EXP	106600,1
+	ASCIZ	\MTPD\
+	EXP	106700,1
+	ASCIZ	\MFPS\
+	EXP	107000,10,-1		;No codes 107000-157777
+	EXP	160000,3
+	ASCIZ	\SUB\
+	EXP	170000,0
+	ASCIZ	\CFCC\
+	EXP	170001,0
+	ASCIZ	\SETF\
+	EXP	170002,0
+	ASCIZ	\SETI\
+	EXP	170003,0
+	ASCIZ	\LDUB\
+	EXP	170004,0
+	ASCIZ	\MNS\
+	EXP	170005,0
+	ASCIZ	\MPP\
+	EXP	170006,10,-1		;No code 170006
+	EXP	170007,0
+	ASCIZ	\MAS\
+	EXP	170010,10,-1		;No code 170010
+	EXP	170011,0
+	ASCIZ	\SETD\
+	EXP	170012,0
+	ASCIZ	\SETL\
+	EXP	170013,10,-1		;No codes 170013-170077
+	EXP	170100,1
+	ASCII	\LDFPS\
+	EXP	170200,1
+	ASCII	\STFPS\
+	EXP	170300,1
+	ASCIZ	\STST\
+	EXP	170400,1
+	ASCIZ	\CLRF\
+	EXP	170500,1
+	ASCIZ	\TSTF\
+	EXP	170600,1
+	ASCIZ	\ABSF\
+	EXP	170700,1
+	ASCIZ	\NEGF\
+	EXP	171000,7
+	ASCIZ	\MULF\
+	EXP	171400,7
+	ASCIZ	\MODF\
+	EXP	172000,7
+	ASCIZ	\ADDF\
+	EXP	172400,7
+	ASCIZ	\LDF\
+	EXP	173000,7
+	ASCIZ	\SUBF\
+	EXP	173400,7
+	ASCIZ	\CMPF\
+	EXP	174000,3
+	ASCIZ	\STF\
+	EXP	174400,7
+	ASCIZ	\DIVF\
+	EXP	175000,3
+	ASCII	\STEXP\
+	EXP	175400,3
+	ASCII	\STCFI\
+	EXP	176000,3
+	ASCII	\STCFD\
+	EXP	176400,7
+	ASCII	\LDEXP\
+	EXP	177000,7
+	ASCII	\LDCIF\
+	EXP	177400,7
+	ASCII	\LDCFD\
+	EXP	200000,10,-1
+DOTEQL:	ASCIZ	\					.=\	   ;KJC(5)
+BLOCKW:	ASCIZ	\.BLKW	\					   ;KJC(5)
+DOTEND:	ASCIZ	\					.END	\  ;KJC(5)
+	LIT
+	END	UNPAL
